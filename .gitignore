@@ -3,4 +3,9 @@
 /output
 /test2
 ABC-EDA.py
-/__pycache__/
+__pycache__/
+
+# Rust / Maturin build artifacts
+/target/
+*.so
+*.whl
