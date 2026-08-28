@@ -1,3 +1,14 @@
-ray>= 1.4
-pandas>=1.3.3
+# Native solver (run.py): only needs the built `mwds_rust` extension.
+#   Build it with:  maturin develop --release
+#                   (or: maturin build --release && pip install target/wheels/mwds_rust-*.whl)
+# Build dependency: maturin>=1.0
+
+# Python reference (hybrid_bee_mwds.py) and tests:
 networkx>=2.6.3
+pandas>=1.3.3
+pytest>=7.0
+
+# Ray is OPTIONAL. Without it the reference solves graphs serially in-process.
+# Only needed for outer graph-level parallelism in the reference; the native
+# kernel uses Rayon (no Python dependency) for parallelism.
+ray>=1.4  # optional

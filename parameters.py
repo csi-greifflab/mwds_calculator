@@ -18,3 +18,6 @@ lmbda = 0.6             # Aggresiveness of probability_vector updates
 mu1 = 0.5               # Probability of selecting a new completely random solution during scout bee phase
 mu2 = 0.5               # Probability of including each node from the best solution in a new solution during scout bee phase
 small_value = 0.05      # Initial non-zero value for probability_vector
+
+# Reproducibility
+random_seed = 0          # Base seed; per-graph seed = random_seed XOR crc32(graph_key)

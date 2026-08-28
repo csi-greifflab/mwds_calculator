@@ -3,23 +3,46 @@
 Created on Wed Nov 10 12:06:39 2021
 
 @author: Jahn Zhong
+
+Corrected sequential reference implementation of the ABC-EDA heuristic for
+the Minimum Weight Dominating Set problem.
+
+Objective (preserved for compatibility):
+    fitness(S) = sum of weights of edges incident to at least one vertex in S
+                + 0.01 * |S|
+The input graphs carry edge weights only (no vertex weights), so the
+"weight" minimized here is the total incident-edge weight of the dominating
+set, with a small per-vertex tiebreaker. This matches the original
+implementation's behavior exactly.
+
+This module is intentionally readable and correct rather than fast; the
+native Rust kernel (mwds_rust) is cross-checked against it.
 """
 
 import os
 import sys
 import time
+import zlib
 from random import choice, random, seed
 from collections import Counter
 from operator import attrgetter
 from pathlib import Path
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import networkx as nx
-import ray
 import pandas as pd
 
 import parameters
+
+# Ray is only used as an outer graph-level scheduler and is optional. When it
+# is unavailable, graphs are solved serially in-process.
+try:
+    import ray
+    _HAS_RAY = True
+except ImportError:  # pragma: no cover - environment dependent
+    ray = None
+    _HAS_RAY = False
 
 
 def main():
@@ -28,6 +51,8 @@ def main():
     # Input
     input_dir = Path(os.path.abspath(sys.argv[1]))
     output_dir = Path(os.path.abspath(sys.argv[2]))
+    cpus = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+    run_seed = int(sys.argv[4]) if len(sys.argv) > 4 else parameters.random_seed
 
     # Store global parameters
     global_parameters = stored_parameters(
@@ -35,22 +60,24 @@ def main():
         output_dir,
         parameters.population_size,
         parameters.max_trials,
-        parameters.max_iterations-1,
+        parameters.max_iterations - 1,
         parameters.onlooker_bees,
         parameters.d,
         parameters.beta,
         lmbda=parameters.lmbda,
         mu1=parameters.mu1,
         mu2=parameters.mu2,
-        small_value=parameters.small_value
+        small_value=parameters.small_value,
+        random_seed=run_seed,
     )
 
-
-
-    # Calculate MWDS in parallel
-    ray.init(num_cpus=int(sys.argv[3]))
-    mwds = dominating_set(get_mds(global_parameters), global_parameters)
-    ray.shutdown()
+    # Calculate MWDS (parallel via Ray when available, else serial)
+    if _HAS_RAY:
+        ray.init(num_cpus=cpus)
+        mwds = dominating_set(get_mds(global_parameters), global_parameters)
+        ray.shutdown()
+    else:
+        mwds = dominating_set(get_mds_serial(global_parameters), global_parameters)
 
     # Remove doublets from mds
     mwds.remove_doublets()
@@ -81,14 +108,20 @@ class stored_parameters:
     mu1: float
     mu2: float
     small_value: float
+    random_seed: int = 0
+
+    # Filled in by __post_init__
+    best_n: int = field(default=0, init=False)
+    graphs: dict = field(default_factory=dict, init=False, repr=False)
+    isolates: dict = field(default_factory=dict, init=False, repr=False)
 
     def get_graphs(self):
         graphs = {}
         isolates = {}
-        for file in self.input_dir.iterdir():  # iterate over files in directory
+        for file in sorted(self.input_dir.iterdir()):
             if str(file).endswith(".csv"):
-                graph_name = file.stem  # set name of graph as filename without extension
-                edge_list = pd.read_csv(file)  # import edge list
+                graph_name = file.stem
+                edge_list = pd.read_csv(file)
                 G = nx.from_pandas_edgelist(
                     edge_list, source='Parm1', target='Parm2', edge_attr='weight')
                 G.remove_edges_from(nx.selfloop_edges(G))
@@ -99,14 +132,18 @@ class stored_parameters:
 
     def __post_init__(self):
         self.graphs, self.isolates = self.get_graphs()
-        self.best_n = int(round(self.population_size/self.d))
+        self.best_n = int(round(self.population_size / self.d))
+
 
 class solution_list:
     def __init__(self, graph, global_parameters):
         self.parameters = global_parameters
         self.graph = graph
         self.solutions = self.init_pop()
-        self.best_solution = self.best()
+        # best_solution / best_iteration are snapshots (deep copies), never
+        # aliases of live population members, so scout mutations cannot
+        # silently overwrite the recorded best.
+        self.best_solution = deepcopy(self.best())
         self.best_iteration = deepcopy(self.best_solution)
         self.probability_vector = self.init_prob_v()
 
@@ -144,19 +181,20 @@ class solution_list:
             list_of_occurence += sol.nodes
         probability_vector = dict(Counter(list_of_occurence))
         probability_vector = {
-            node: probability_vector[node]/parameters.best_n for node in probability_vector.keys()}
+            node: probability_vector[node] / self.parameters.best_n
+            for node in probability_vector.keys()}
 
         # Stores probability of nodes not occuring in best_n solutions as small_value in probability_vector
         rest_of_nodes = [
             node for node in all_nodes if node not in probability_vector.keys()]
         probability_vector = probability_vector | {
-            node: parameters.small_value for node in rest_of_nodes}
+            node: self.parameters.small_value for node in rest_of_nodes}
 
         return probability_vector
 
     def update_prob_v(self):
         best_n_solutions = sorted(self.solutions, key=attrgetter('fitness'))[
-            :parameters.best_n]
+            :self.parameters.best_n]
         list_of_occurence = []
         for sol in best_n_solutions:
             list_of_occurence += sol.nodes
@@ -164,48 +202,50 @@ class solution_list:
 
         # Update probability_vector based on current probability and probability of node in best_n solutions.
         # Weighting is determined by parameter lambda (lmbda).
-        # Lower lambda means more conservative updating while a higher lmbda value leads to more aggressive updating of the probability_vector
+        # Lower lambda means more conservative updating while a higher lmbda value leads to more aggressive updating
         for node in occurences:
             self.probability_vector[node] = (
-                1-parameters.lmbda)*self.probability_vector[node] + parameters.lmbda*(occurences[node]/parameters.best_n)
+                (1 - self.parameters.lmbda) * self.probability_vector[node]
+                + self.parameters.lmbda * (occurences[node] / self.parameters.best_n))
 
     def onlooker_bee_phase(self):
-        seed()
-        for bee in range(parameters.onlooker_bees):
+        for bee in range(self.parameters.onlooker_bees):
             # Randomly choose a solution to explore further
             index = choice(range(len(self.solutions)))
+            # Construct the candidate from the mutated parent set (not empty):
+            # the constructor is solution(graph, parameters, nodes).
             new_solution = solution(
-                self.graph, self.solutions[index].mutate(self.probability_vector))
+                self.graph, self.parameters,
+                self.solutions[index].mutate(self.probability_vector))
             new_solution.repair()
             new_solution.improve()
             if new_solution.fitness_score() < self.solutions[index].fitness_score():
                 self.solutions[index] = deepcopy(new_solution)
-            self.best_iteration = self.best()
-
+            self.best_iteration = deepcopy(self.best())
 
 
 class solution:
-    def __init__(self, graph, global_parameters, nodes=set()):
+    def __init__(self, graph, global_parameters, nodes=None):
         self.parameters = global_parameters
         self.graph = graph
         self.edge_list = nx.to_pandas_edgelist(
             self.graph, source='Parm1', target='Parm2')
-        self.nodes = set(nodes)
+        self.nodes = set(nodes) if nodes is not None else set()
         self.fitness = self.fitness_score()  # lower = better
 
     def random_solution(self):
-        seed()
         self.nodes = set()
+        node_order = list(self.graph.nodes())
         while nx.is_dominating_set(self.graph, self.nodes) == False:
-            self.nodes.add(choice(list(self.graph.nodes())))
+            self.nodes.add(choice(node_order))
         self.update_fitness()
 
     def fitness_score(self):
-        # sum of weights associated with nodes in solution
+        # sum of weights associated with edges incident to the solution set
         fitness_score = self.edge_list.loc[self.edge_list['Parm2'].isin(list(
             self.nodes)) + self.edge_list['Parm1'].isin(list(self.nodes)), 'weight'].sum()
         # add penalty per number of nodes
-        fitness_score += len(self.nodes)*0.01
+        fitness_score += len(self.nodes) * 0.01
         return fitness_score
 
     def update_fitness(self):
@@ -226,15 +266,15 @@ class solution:
                 neighbors_of_set.add(neighbor)
         dominated = set.union(self.nodes, neighbors_of_set)
 
-        not_in_solution = [node for node in list(
-            self.graph.nodes()) if node not in self.nodes]
+        not_in_solution = sorted(node for node in self.graph.nodes()
+                                 if node not in self.nodes)
 
         # Store node values in dictionary
         vertex = {}
         for node in not_in_solution:
             vertex[node] = {}
-            undominated_neighbors = [node for node in list(
-                self.graph.neighbors(node)) if node not in dominated]
+            undominated_neighbors = [n for n in list(
+                self.graph.neighbors(node)) if n not in dominated]
             vertex[node]['weight_sum'] = self.graph.degree(node, 'weight')
             vertex[node]['degree'] = self.graph.degree(node)
             vertex[node]['weight_sum_of_non_dominated_neighbors'] = 0
@@ -250,7 +290,7 @@ class solution:
             heuristics[2][node] = vertex[node]['weight_sum_of_non_dominated_neighbors'] / \
                 vertex[node]['weight_sum']
             heuristics[3][node] = (vertex[node]['weight_sum_of_non_dominated_neighbors']
-                                   * vertex[node]['degree'])/vertex[node]['weight_sum']
+                                   * vertex[node]['degree']) / vertex[node]['weight_sum']
 
         # Randomly selects one of three calculations to use
         random_choice = choice([1, 2, 3])
@@ -259,28 +299,22 @@ class solution:
         return best_node
 
     def improve(self):
-        # If a node can be removed from the solution while remaining dominant, it is stored in a list of redundant nodes
-        # From this list a node is selected by a heuristic function and removed from the solution
-        # Repeat until solution includes no redundant nodes
-        redundant_nodes = []
-        for node in self.nodes:
-            tmp_set = deepcopy(self.nodes)
-            tmp_set.remove(node)
-            if nx.is_dominating_set(self.graph, tmp_set) == True:
-                redundant_nodes.append(node)
-        while redundant_nodes != []:
+        # If a node can be removed from the solution while remaining dominant,
+        # it is stored in a list of redundant nodes. From this list a node is
+        # selected by a heuristic function and removed from the solution.
+        # Repeat until the solution includes no redundant nodes. The redundant
+        # set is recomputed after every removal because each removal can make
+        # other vertices non-redundant.
+        while True:
+            redundant_nodes = sorted(node for node in self.nodes
+                                    if nx.is_dominating_set(self.graph, self.nodes - {node}))
+            if not redundant_nodes:
+                break
             self.nodes.remove(self.heuristic_improv(redundant_nodes))
-            redundant_nodes = []
-            for node in redundant_nodes:
-                tmp_set = deepcopy(self.nodes)
-                tmp_set.remove(node)
-                if nx.is_dominating_set(self.graph, tmp_set) == True:
-                    redundant_nodes.append(node)
         self.update_fitness()
 
     def heuristic_improv(self, redundant_nodes):
         # Analogous to random_heuristic_node() but with only calculation to determine best candidate for removal
-        heuristics = {}
         vertex = {}
         for node in redundant_nodes:
             vertex[node] = {}
@@ -292,7 +326,6 @@ class solution:
         return best_node
 
     def mutate(self, probability_vector):
-        seed()
         all_nodes = list(self.graph.nodes())
 
         # Generate neighboring solution by adding nodes from the parent solution and the probability_vector
@@ -300,33 +333,48 @@ class solution:
         # The higher the beta, the more aggressive.
         mutation = set()
         for node in all_nodes:
-            if random() < parameters.beta and random() < probability_vector[node]:
+            if random() < self.parameters.beta and random() < probability_vector[node]:
                 mutation.add(node)
             elif node in self.nodes:
                 mutation.add(node)
         return mutation
 
     def emp_bee_phase(self, probability_vector):
-        # Mutates current solution until no improvement has been made for max_trials
+        # Mutate current solution until no improvement has been made for max_trials.
+        # The mutation is a superset of the parent (parent nodes are always kept),
+        # so it is feasible; repair is a no-op and `improve()` removes the newly
+        # redundant vertices. Without this local search the mutation's fitness
+        # could never be lower than the parent's, so the employed-bee phase would
+        # never update its population member. This matches the local search the
+        # onlooker phase applies and the ABC-EDA publication's employed phase.
         trials_with_no_change = 0
-        while trials_with_no_change <= parameters.max_trials:
-            mutation = solution(self.graph, self.mutate(probability_vector))
+        while trials_with_no_change <= self.parameters.max_trials:
+            mutation = solution(self.graph, self.parameters,
+                                self.mutate(probability_vector))
+            mutation.repair()
+            mutation.improve()
             if mutation.fitness_score() < self.fitness_score():
-                self = deepcopy(mutation)
+                # Replace this solution in place (rebinding `self` would only
+                # touch the local variable and leave the population member
+                # unchanged). Reset the trial counter on improvement, as in
+                # the standard ABC scheme.
+                self.nodes = set(mutation.nodes)
+                self.fitness = mutation.fitness
+                trials_with_no_change = 0
             else:
                 trials_with_no_change += 1
 
     def scout_bee_phase(self, best_iteration):
-        seed()
         # After employed_bee_phase() exhausted local solution space:
         # mu1 is the probability of selecting a new completely random solution
-        if random() < parameters.mu1:
+        if random() < self.parameters.mu1:
             self.random_solution()
-        # mu2 is the probability of each node in the best solution being used to construct the new solution instead
+        # mu2 is the probability of each node in the best solution being used
+        # to construct the new solution instead
         else:
             self.nodes = set()
             for node in best_iteration.nodes:
-                if random() < parameters.mu2:
+                if random() < self.parameters.mu2:
                     self.nodes.add(node)
             self.repair()
 
@@ -364,9 +412,9 @@ class dominating_set:
     def export(self):
         self.parameters.output_dir.mkdir(parents=True, exist_ok=True)
         self.parameters.output_dir.chmod(0o776)
-        file_path = "{}/{}/{}_ds.csv".format(self.parameters.output_dir.as_posix(), 
-                                          self.parameters.input_dir.name,
-                                          self.parameters.input_dir.name)
+        file_path = "{}/{}/{}_ds.csv".format(self.parameters.output_dir.as_posix(),
+                                             self.parameters.input_dir.name,
+                                             self.parameters.input_dir.name)
         with open(file_path, 'w') as file:
             file.write("subset_threshold,dominating_set,doublets,isolated_nodes\n")
             for graph in self.ds.keys():
@@ -378,7 +426,7 @@ class dominating_set:
                 isol_list = str(self.isolated_nodes[graph])
                 isol_list = '"{}"'.format(isol_list[1: len(isol_list) - 1])
                 file.write('{},{},{},{}\n'.format(graph, ds_list, doubles_list, isol_list))
-        
+
         file_path = Path("{}/{}/logs/".format(
             self.parameters.output_dir.as_posix(),
             self.parameters.input_dir.name))
@@ -391,15 +439,19 @@ class dominating_set:
         file_path = Path("{}/{}/log.csv".format(
             self.parameters.output_dir.as_posix(),
             self.parameters.input_dir.name))
-        with open(file_path,'w') as f:
+        with open(file_path, 'w') as f:
             f.write('graph,iterations\n')
             for key, iterations in logs.items():
                 f.write('{},{}\n'.format(key, iterations))
-                
 
-@ray.remote
-def abc_eda(key, graph, global_parameters):
-    seed()
+
+def abc_eda_solve(key, graph, global_parameters):
+    """Pure algorithm. Returns (best_nodes, log_iteration)."""
+    # Deterministic per-graph seed derived from the run seed and a stable hash
+    # of the graph key (zlib.crc32 is stable across processes, unlike hash()).
+    graph_seed = (global_parameters.random_seed ^ zlib.crc32(key.encode())) & 0xFFFFFFFF
+    seed(graph_seed)
+
     # Initialize starting population of solutions and probability_vector
     hive = solution_list(graph, global_parameters)
 
@@ -411,18 +463,18 @@ def abc_eda(key, graph, global_parameters):
         iterations += 1
         for bee in hive.solutions:
             bee.emp_bee_phase(hive.probability_vector)
-            hive.best_iteration = hive.best()
+            hive.best_iteration = deepcopy(hive.best())
             bee.scout_bee_phase(hive.best_iteration)
         hive.onlooker_bee_phase()
         hive.update_prob_v()
-        if hive.best_iteration.fitness_score() < hive.best_solution.fitness_score():
+        if hive.best_iteration.fitness < hive.best_solution.fitness:
             log_iteration = iterations
             hive.best_solution = deepcopy(hive.best_iteration)
             print('{}: New Best solution found after {} iterations'.format(key, iterations))
-            if iterations > local_iterations/2:
+            if iterations > local_iterations / 2:
                 local_iterations += 1
     print('Max ({}) iterations reached for {}'.format(iterations, key))
-    
+
     logdir_path = Path("{}/{}/logs/".format(
         global_parameters.output_dir.as_posix(),
         global_parameters.input_dir.name))
@@ -431,24 +483,48 @@ def abc_eda(key, graph, global_parameters):
         global_parameters.output_dir.as_posix(),
         global_parameters.input_dir.name,
         key)
-    with open(file_path,'w') as file:
+    with open(file_path, 'w') as file:
         file.write(str(log_iteration))
-    return list(hive.best_solution.nodes)
+    return list(hive.best_solution.nodes), log_iteration
 
 
-def get_mds(global_parameters):
-    # Calculates minimum weight dominating set for each graph in parallel and stores the solutions in mds_dict
+def get_mds_serial(global_parameters):
     print('Global Parameters: \n{}'.format(global_parameters))
     print("Calculating MWDS for following graphs:")
     for graph in sorted(list(global_parameters.graphs)):
         print(graph)
     mds_dict = {}
     for key, graph in global_parameters.graphs.items():
-        mds_dict[key] = abc_eda.remote(key, graph, global_parameters)
-
-    mds_dict = {graph: ray.get(mds_dict[graph])
-                for graph in global_parameters.graphs}
+        nodes, _ = abc_eda_solve(key, graph, global_parameters)
+        mds_dict[key] = nodes
     return mds_dict
+
+
+if _HAS_RAY:
+
+    @ray.remote
+    def _abc_eda_remote(key, graph, global_parameters):
+        nodes, _ = abc_eda_solve(key, graph, global_parameters)
+        return nodes
+
+    def get_mds(global_parameters):
+        # Calculates minimum weight dominating set for each graph in parallel
+        print('Global Parameters: \n{}'.format(global_parameters))
+        print("Calculating MWDS for following graphs:")
+        for graph in sorted(list(global_parameters.graphs)):
+            print(graph)
+        mds_dict = {}
+        for key, graph in global_parameters.graphs.items():
+            mds_dict[key] = _abc_eda_remote.remote(key, graph, global_parameters)
+        mds_dict = {graph: ray.get(mds_dict[graph])
+                    for graph in global_parameters.graphs}
+        return mds_dict
+
+else:
+
+    def get_mds(global_parameters):
+        return get_mds_serial(global_parameters)
+
 
 if __name__ == '__main__':
     main()
